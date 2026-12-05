@@ -1,0 +1,47 @@
+name: Update portfolio snapshot
+
+on:
+  schedule:
+    # 22:15 UTC, Monday to Friday: after the US close in both winter and summer
+    # (23:15 in Madrid in winter, 00:15 in summer). GitHub may start it a few minutes late.
+    - cron: "15 22 * * 1-5"
+  workflow_dispatch: {}   # "Run workflow" button for a manual refresh
+  push:
+    paths:
+      - "data/positions.csv"   # refresh immediately when you edit your positions
+
+permissions:
+  contents: write
+
+concurrency:
+  group: portfolio-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Compute returns
+        run: python scripts/update_portfolio.py
+
+      - name: Commit updated data
+        run: |
+          git config user.name  "portfolio-bot"
+          git config user.email "portfolio-bot@users.noreply.github.com"
+          git add data/*.csv
+          if git diff --cached --quiet; then
+            echo "No changes"
+          else
+            git commit -m "Portfolio snapshot $(date -u +%Y-%m-%d)"
+            git push
+          fi
