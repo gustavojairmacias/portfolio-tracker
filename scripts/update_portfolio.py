@@ -47,15 +47,24 @@ def load_prices(ticker: str, start: date) -> pd.DataFrame:
     Close is split-adjusted but NOT dividend-adjusted (auto_adjust=False),
     so dividends can be added back explicitly.
     """
+    import time
     import yfinance as yf
 
-    hist = yf.Ticker(ticker).history(
-        start=(start - timedelta(days=10)).isoformat(),
-        auto_adjust=False,
-        actions=True,
-    )
+    hist, last_err = pd.DataFrame(), None
+    for attempt in range(4):  # Yahoo occasionally rate-limits cloud runners
+        try:
+            hist = yf.Ticker(ticker).history(
+                start=(start - timedelta(days=10)).isoformat(),
+                auto_adjust=False,
+                actions=True,
+            )
+            if not hist.empty:
+                break
+        except Exception as err:  # noqa: BLE001
+            last_err = err
+        time.sleep(15 * (attempt + 1))
     if hist.empty:
-        raise RuntimeError(f"No price data returned for {ticker}")
+        raise RuntimeError(f"No price data returned for {ticker}: {last_err}")
     hist.index = pd.to_datetime(hist.index).tz_localize(None).normalize()
     out = pd.DataFrame(index=hist.index)
     out["close"] = hist["Close"].astype(float)
@@ -122,10 +131,20 @@ def nice_date(d: pd.Timestamp) -> str:
 # ---------------------------------------------------------------- main
 def build(positions: pd.DataFrame, price_loader=load_prices) -> dict[str, pd.DataFrame]:
     positions = positions.copy()
+    positions.columns = [c.strip().lower() for c in positions.columns]
+    # Accept "average_price" (preferred) or the older "entry_price" header.
+    if "entry_price" not in positions.columns and "average_price" in positions.columns:
+        positions = positions.rename(columns={"average_price": "entry_price"})
+    if "entry_price" not in positions.columns:
+        raise SystemExit("positions.csv needs an 'average_price' column")
+    for col in ("thesis_url", "closing_post_url", "currency", "exit_date", "exit_price"):
+        if col not in positions.columns:
+            positions[col] = None
     positions["entry_date"] = pd.to_datetime(positions["entry_date"])
     positions["exit_date"] = pd.to_datetime(positions.get("exit_date"), errors="coerce")
     positions["status_key"] = positions["status"].str.strip().str.lower()
-    positions = positions.fillna({"thesis_url": "", "closing_post_url": "", "currency": ""})
+    for col in ("thesis_url", "closing_post_url", "currency"):
+        positions[col] = positions[col].astype(object).where(positions[col].notna(), "").astype(str)
 
     start = positions["entry_date"].min().date()
     prices = {t: price_loader(t, start) for t in sorted(set(positions["ticker"]) | {BENCHMARK})}
@@ -158,7 +177,7 @@ def build(positions: pd.DataFrame, price_loader=load_prices) -> dict[str, pd.Dat
                 "Company": company_link(p["name"], p["thesis_url"]),
                 "Ticker": p["ticker"],
                 "Held": f"{nice_date(p['entry_date'])} to {nice_date(p['exit_date'])}",
-                "Entry price": round(float(p["entry_price"]), 2),
+                "Average price": round(float(p["entry_price"]), 2),
                 "Exit price": round(float(p["exit_price"]), 2),
                 "Total return %": pct(final),
                 f"{BENCHMARK_LABEL} same period %": pct(btr.iloc[-1]),
@@ -174,7 +193,7 @@ def build(positions: pd.DataFrame, price_loader=load_prices) -> dict[str, pd.Dat
                 "Ticker": p["ticker"],
                 "Status": status_badge(p["status"]),
                 "Since": nice_date(p["entry_date"]),
-                "Entry price": round(float(p["entry_price"]), 2),
+                "Average price": round(float(p["entry_price"]), 2),
                 "Last close": round(last_close, 2),
                 "Currency": p["currency"],
                 "Dividends/share": round(divs, 2),
@@ -193,7 +212,7 @@ def build(positions: pd.DataFrame, price_loader=load_prices) -> dict[str, pd.Dat
     live = pd.DataFrame(live_rows).sort_values("Total return %", ascending=False) \
         if live_rows else pd.DataFrame()
     closed = pd.DataFrame(closed_rows, columns=[
-        "Company", "Ticker", "Held", "Entry price", "Exit price", "Total return %",
+        "Company", "Ticker", "Held", "Average price", "Exit price", "Total return %",
         f"{BENCHMARK_LABEL} same period %", "Excess (pts)", "Closing post"])
 
     # History: equal-weighted average of positions held on each day.
